@@ -17,12 +17,16 @@
   let generation=0, layout="", retryTimer=0, near=[];
   let here=-1, direction=1, speed=0, lead=0, decodeMs=150, position=null, painted=null, dissolveStart=null, stale=true;
 
-  // Even frames sit below, odd frames above, and the old picture fades out on top after a jump.
+  // Even frames sit below, odd frames above. On top, another shot fades in or out.
   const layers=["even","odd","old"].map(()=>{
     const node=add(stage,"div","");
     return {node,image:null,frame:-1,opacity:""};
   });
   const [even,odd,old]=layers;
+  // Where the film itself jumps to another shot: the last frame before the jump, how many frames
+  // on each side dissolve into one another, and optionally how much more scroll distance to give it.
+  const cuts=Array.isArray(data.filmCuts)?data.filmCuts:[];
+  const cutAt=frame=>cuts.find(([last,reach])=>frame>last-reach && frame<last+1+reach);
   const sheetOf=frame=>Math.floor(frame/perSheet);
   const exists=n=>n>=0 && n<sheetCount;
 
@@ -40,9 +44,9 @@
     image.src=base+"/"+layout+"/"+String(index).padStart(3,"0")+".webp?v=cors2";
   }
   function forget(index) {
-    const {image,loaded}=files.get(index);
+    const {image}=files.get(index);
     files.delete(index);
-    if(!loaded){image.onload=image.onerror=null;image.removeAttribute("src");}
+    image.onload=image.onerror=null;image.removeAttribute("src");
   }
   async function mount(index) {
     const version=generation, {image}=files.get(index);
@@ -99,8 +103,9 @@
     for(let i=1;i<=AHEAD;i++)if((here+i*step)%4===0)queue.push(here+i*step);
     for(let i=1;i<=AHEAD;i++)queue.push(here+i*step);
     for(let i=1;i<=BEHIND;i++)queue.push(here-i*step);
-    // Distant files are let go; the browser's own cache still has the finished ones.
-    for(const n of [...files.keys()])if(Math.abs(n-here)>AHEAD+4 && !openings.includes(n) && !decoding.has(n))forget(n);
+    // Finished files are kept: they are small, scrolling back is instant, and throwing many away
+    // makes the browser stop for a long clean-up mid-scroll. Unfinished distant ones are dropped.
+    for(const [n,file] of [...files])if(!file.loaded && Math.abs(n-here)>AHEAD+4 && !openings.includes(n))forget(n);
     let active=0;
     for(const file of files.values())if(!file.loaded)active++;
     // The sheet on screen should not have to share the connection with many others.
@@ -133,6 +138,12 @@
     const value=String(opacity);
     if(layer.opacity!==value){layer.opacity=value;layer.node.style.opacity=value;}
   }
+  function blend(frame) {
+    const first=Math.floor(frame), part=frame-first, isOdd=first%2===1;
+    show(isOdd?odd:even,first);
+    if(part)show(isOdd?even:odd,first+1);
+    fade(odd,isOdd?1-part:part);
+  }
   function setLayout() {
     const variant=portrait.matches?"mobile":"desktop";
     if(variant===layout)return;
@@ -145,12 +156,15 @@
   window.weddingFilm={
     resize(){setLayout();stale=true;},
     // Returns true while the picture still has somewhere to go.
-    draw(goal,time,dt,snap) {
+    draw(goal,time,dt,snap,settled) {
       // Rests on a whole frame and glides between frames while moving.
-      const rest=Math.round(goal);
+      let rest=Math.round(goal);
+      // A pause never lands halfway through a dissolve.
+      const pausedIn=(settled || snap) && cutAt(rest);
+      if(pausedIn)rest=rest<=pausedIn[0]?pausedIn[0]-pausedIn[1]:pausedIn[0]+1+pausedIn[1];
       if(position===null || snap)position=rest;
       const before=position;
-      position+=(rest-position)*-Math.expm1(-dt/55);
+      position+=(rest-position)*-Math.expm1(-dt/(pausedIn?160:55));
       if(Math.abs(rest-position)<.02)position=rest;
       if(position!==before)direction=position>before?1:-1;
       const low=Math.floor(position), mix=position-low;
@@ -170,10 +184,18 @@
           const last=nearestFrame(Math.round(painted));
           if(Math.abs(last-painted)<1){show(old,last);fade(old,1);dissolveStart=time;}
         }
-        const first=Math.floor(shown), part=shown-first, isOdd=first%2===1;
-        show(isOdd?odd:even,first);
-        if(part)show(isOdd?even:odd,first+1);
-        fade(odd,isOdd?1-part:part);
+        const cut=dissolveStart===null && cutAt(shown);
+        // Both shots keep moving, at half speed, while one gives way to the other.
+        const into=cut && (shown-cut[0]+cut[1])/(2*cut[1]+1);
+        const outgoing=cut && cut[0]-cut[1]*(1-into), incoming=cut && cut[0]+1+cut[1]*into;
+        const [main,other]=into<.5?[outgoing,Math.round(incoming)]:[incoming,Math.round(outgoing)];
+        if(cut && [Math.floor(main),Math.ceil(main),other].every(frame=>mounted.has(sheetOf(frame)))) {
+          blend(main);
+          show(old,other);fade(old,into<.5?ease(into):1-ease(into));
+        } else {
+          blend(shown);
+          if(dissolveStart===null)fade(old,0);
+        }
         painted=shown;
         stage.classList.add("ready");
       }

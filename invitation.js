@@ -78,8 +78,31 @@ let starts=[], end=1, overflow=panels.map(()=>0);
 // One story coordinate per chapter, plus one for the end of the closing scene.
 // Interpolation in story coordinates also supports custom chapters that hold the same film frame.
 function frameAt(moment) {
-  const index=Math.min(sections.length-1,Math.floor(moment));
-  return (stops[index]+(stops[index+1]-stops[index])*clamp(moment-index))*(data.playback.frameCount-1);
+  const index=Math.min(sections.length-1,Math.floor(moment)), last=data.playback.frameCount-1;
+  const from=stops[index]*last, to=stops[index+1]*last, mix=clamp(moment-index);
+  if(!effort || to<=from)return from+(to-from)*mix;
+  const wanted=effortAt(from)+(effortAt(to)-effortAt(from))*mix;
+  let low=Math.floor(from), high=Math.ceil(to);
+  while(high-low>1){const mid=(low+high)>>1;if(effort[mid]<=wanted)low=mid;else high=mid;}
+  return Math.min(to,Math.max(from,low+(wanted-effort[low])/(effort[high]-effort[low])));
+}
+// filmPace holds how much the camera moves, sampled evenly along the film. Fast stretches get
+// more scroll distance and still ones less, so the picture travels at an even speed.
+const effort=(()=>{
+  const pace=data.filmPace, count=data.playback.frameCount;
+  if(!Array.isArray(pace) || pace.length<2 || !pace.every(p=>p>0))return null;
+  const sums=new Float64Array(count);
+  for(let i=1;i<count;i++) {
+    const at=(i-.5)/(count-1)*(pace.length-1), k=Math.min(pace.length-2,Math.floor(at));
+    // A cut may ask for more scroll distance, so its dissolve is not over too soon.
+    const cut=(data.filmCuts||[]).find(([last,reach])=>i>last-reach && i<=last+1+reach);
+    sums[i]=sums[i-1]+(pace[k]+(pace[k+1]-pace[k])*(at-k))*(cut?.[2]||1);
+  }
+  return sums;
+})();
+function effortAt(frame) {
+  const low=Math.min(effort.length-2,Math.floor(frame));
+  return effort[low]+(effort[low+1]-effort[low])*(frame-low);
 }
 const activeAt=moment=>Math.min(sections.length-1,Math.floor(moment+.14));
 const ease=t=>t*t*(3-2*t);
@@ -163,7 +186,7 @@ function frame(time) {
   showMoment(shown);
   if(window.weddingFilm) {
     const filmGoal=frameAt(reducedMotion.matches?activeAt(shown):shown);
-    moving=window.weddingFilm.draw(filmGoal,time,dt,snap) || moving;
+    moving=window.weddingFilm.draw(filmGoal,time,dt,snap,target===shown) || moving;
   }
   if(moving)wakeInvitation();else previousTime=0;
 }
