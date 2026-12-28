@@ -24,7 +24,9 @@ const weddingDate = new Date(data.date);
 const formatDate = options => weddingDate.toLocaleDateString(data.language, {timeZone:data.timeZone, ...options});
 document.title = data.title.replace("{couple}",couple);
 for (const [key, value] of Object.entries(data.colors)) document.documentElement.style.setProperty("--" + key, value);
-document.querySelector(".scene").style.backgroundImage = "url(" + JSON.stringify(data.backdrop) + ")";
+// The still backdrop stands in only when there is no film, or the film cannot be reached.
+function showBackdrop() { document.querySelector(".scene").style.backgroundImage = "url(" + JSON.stringify(data.backdrop) + ")"; }
+if (!data.filmBase) showBackdrop();
 put("first", data.names[0]); put("second", data.names[1]);
 put("dateline", data.place + " · " + formatDate({month:"long",year:"numeric"}));
 put("date", formatDate({day:"numeric",month:"long",year:"numeric"}));
@@ -49,9 +51,13 @@ const units = data.countdownUnits.map(label => {
 });
 function tick() {
   const remaining = Math.max(0, Math.floor((weddingDate.getTime()-Date.now()) / 1000));
-  put("until", remaining ? data.countdownHeading : data.countdownComplete);
+  const heading=remaining ? data.countdownHeading : data.countdownComplete;
+  if(byId("until").textContent!==heading) put("until",heading);
   const parts = [Math.floor(remaining/86400), Math.floor(remaining/3600)%24, Math.floor(remaining/60)%60, remaining%60];
-  units.forEach((node,i) => {node.textContent = String(parts[i]).padStart(2,"0");});
+  units.forEach((node,i) => {
+    const text=String(parts[i]).padStart(2,"0");
+    if(node.textContent!==text) node.textContent=text;
+  });
 }
 tick(); setInterval(tick,1000);
 const sections = Array.from(document.querySelectorAll("main section"));
@@ -65,60 +71,147 @@ const panels = sections.map(section => section.querySelector(".panel"));
 const clamp = value => Math.min(1,Math.max(0,value));
 const stops = [...data.chapterFilmPercent.map(p => p/100),1];
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-let starts = [], end = 1, sampleQueued = false;
+const scene=document.querySelector(".scene");
+const hint=byId("hint"), progress=byId("progress"), unfold=byId("unfold");
+let starts=[], end=1, overflow=panels.map(()=>0);
 
 // One story coordinate per chapter, plus one for the end of the closing scene.
 // Interpolation in story coordinates also supports custom chapters that hold the same film frame.
 function frameAt(moment) {
-  const index = Math.min(sections.length-1,Math.floor(moment));
-  const mix = clamp(moment-index);
-  return Math.round((stops[index]+(stops[index+1]-stops[index])*mix)*(data.playback.frameCount-1));
+  const index=Math.min(sections.length-1,Math.floor(moment));
+  return (stops[index]+(stops[index+1]-stops[index])*clamp(moment-index))*(data.playback.frameCount-1);
+}
+const activeAt=moment=>Math.min(sections.length-1,Math.floor(moment+.14));
+const ease=t=>t*t*(3-2*t);
+const shownStyles=panels.map(()=>({}));
+function style(i,name,value) {
+  if(shownStyles[i][name]===value)return;
+  shownStyles[i][name]=value;panels[i].style[name]=value;
 }
 function showMoment(moment) {
-  const active = Math.min(sections.length-1,Math.floor(moment+.14));
-  for(const [i,panel] of panels.entries()) {
-    const phase = moment-i;
-    const enter = i === 0 ? 1 : clamp((phase+.28)/.28);
-    const leave = i === panels.length-1 ? 1 : clamp((1-phase)/.28);
-    const t = Math.min(enter,leave);
-    const opacity = reducedMotion.matches ? Number(i===active) : t*t*(3-2*t);
-    panel.style.opacity = opacity;
-    panel.style.visibility = opacity > 0 ? "visible" : "hidden";
-    panel.style.transform = reducedMotion.matches ? "none" : "translate3d(0,"+(1-enter-(1-leave))*14+"px,0)";
-    if (panel.inert !== (i!==active)) panel.inert=i!==active;
+  const active=activeAt(moment);
+  for(const i of panels.keys()) {
+    const phase=moment-i;
+    // One chapter's words clear before the next chapter's arrive, so they never overlap.
+    const enter=i===0?1:ease(clamp((phase+.18)/.18));
+    const leave=i===panels.length-1?1:ease(clamp((.86-phase)/.22));
+    let opacity=reducedMotion.matches?Number(i===active):Math.min(enter,leave);
+    // A long glide passes over the chapters in between without flashing their words.
+    if(glideEnds && !glideEnds.includes(i))opacity*=1-hush;
+    style(i,"visibility",opacity>.001?"visible":"hidden");
+    if(opacity>.001) {
+      const drift=reducedMotion.matches?0:(leave-enter)*36;
+      // Words taller than the screen travel with the scroll instead of trapping it.
+      const pan=overflow[i]*ease(clamp((phase-.08)/.5));
+      style(i,"opacity",String(opacity));
+      style(i,"transform","translate3d(0,"+(drift-pan).toFixed(2)+"px,0)");
+    }
+    if(panels[i].inert!==(i!==active))panels[i].inert=i!==active;
   }
   if(active!==current) {
     current=active;
     links.forEach((link,i)=>{if(i===active)link.setAttribute("aria-current","step");else link.removeAttribute("aria-current");});
     const status=byId("current");status.replaceChildren();add(status,"strong",String(active+1).padStart(2,"0"));status.append(" "+data.chapters[active]);
     const last=active===sections.length-1;
-    byId("unfold").textContent=last?data.restartLabel:data.nextLabel;
-    byId("unfold").href="#"+sections[last?0:active+1].id;
+    unfold.textContent=last?data.restartLabel:data.nextLabel;
+    unfold.href="#"+sections[last?0:active+1].id;
   }
-  byId("hint").hidden=moment>.035;
-  byId("progress").style.transform="scaleX("+moment/sections.length+")";
+  const hideHint=moment>.035;
+  if(hint.hidden!==hideHint)hint.hidden=hideHint;
+  progress.style.transform="scaleX("+moment/sections.length+")";
 }
-function readMoment() {
-  const y=Math.max(0,Math.min(end,scrollY));
+function momentAt(position) {
+  const y=Math.max(0,Math.min(end,position));
   if(y>=end)return sections.length;
   let i=starts.length-1;
   while(i>0 && starts[i]>y)i--;
   return i+clamp((y-starts[i])/Math.max(1,(starts[i+1]??end)-starts[i]));
 }
-function sample() {
-  sampleQueued=false;
-  const moment=readMoment();
-  if(window.updateWeddingFilm) window.updateWeddingFilm(moment);
-  else showMoment(moment);
+
+// A single loop reads the scroll position and moves words and film together.
+let shown=null, speed=0, task=0, previousTime=0, glide=null, glideEnds=null, hush=0;
+function wakeInvitation(){if(!task)task=requestAnimationFrame(frame);}
+function frame(time) {
+  task=0;
+  const dt=previousTime?Math.max(1,Math.min(50,time-previousTime)):16;
+  previousTime=time;
+  let y=scrollY;
+  if(glide) {
+    glide.elapsed+=dt;
+    const t=clamp(glide.elapsed/glide.duration);
+    y=glide.from+(glide.to-glide.from)*(t*t*t*(t*(t*6-15)+10));
+    scrollTo({top:y,behavior:"instant"});
+    if(t===1){y=glide.to;glide=null;}
+  }
+  const target=momentAt(y), snap=reducedMotion.matches || shown===null;
+  if(snap){shown=target;speed=0;}
+  else {
+    // A critically damped spring: no overshoot, and no sudden start on each wheel notch.
+    const rate=2000/data.playback.smoothingMs, s=dt/1000, gap=shown-target;
+    const push=(speed+rate*gap)*s, decay=Math.exp(-rate*s);
+    shown=target+(gap+push)*decay;
+    speed=(speed-rate*push)*decay;
+    if(Math.abs(shown-target)<.0002 && Math.abs(speed)<.002){shown=target;speed=0;}
+  }
+  let moving=glide!==null || shown!==target;
+  if(glideEnds) {
+    const goal=glide?1:0;
+    hush+=(goal-hush)*-Math.expm1(-dt/90);
+    if(!goal && hush<.01){hush=0;glideEnds=null;}
+    moving=moving || glideEnds!==null;
+  }
+  showMoment(shown);
+  if(window.weddingFilm) {
+    const filmGoal=frameAt(reducedMotion.matches?activeAt(shown):shown);
+    moving=window.weddingFilm.draw(filmGoal,time,dt,snap) || moving;
+  }
+  if(moving)wakeInvitation();else previousTime=0;
 }
-function queueSample(){if(!sampleQueued){sampleQueued=true;requestAnimationFrame(sample);}}
-function measure(){
+function measure() {
   starts=sections.map(section=>section.offsetTop);
-  end=Math.max(1,document.documentElement.scrollHeight-innerHeight);
-  queueSample();
+  // The scene is as tall as the screen with browser bars tucked away, so a sliding bar moves nothing.
+  end=Math.max(1,document.documentElement.scrollHeight-Math.max(innerHeight,scene.clientHeight));
+  overflow=panels.map(panel=>{
+    const box=getComputedStyle(panel);
+    const words=panel.firstElementChild.offsetHeight+parseFloat(box.paddingTop)+parseFloat(box.paddingBottom);
+    return Math.max(0,Math.ceil(words-panel.clientHeight));
+  });
+  window.weddingFilm?.resize();
+  wakeInvitation();
 }
+function stopGlide(){glide=null;}
+function glideTo(y) {
+  const to=Math.max(0,Math.min(document.documentElement.scrollHeight-innerHeight,y));
+  if(reducedMotion.matches){scrollTo({top:to,behavior:"instant"});return;}
+  const from=scrollY, first=activeAt(momentAt(from)), last=activeAt(momentAt(to));
+  const chapters=Math.abs(momentAt(to)-momentAt(from));
+  glide={from,to,elapsed:0,duration:Math.min(4200,700+1200*Math.sqrt(chapters))};
+  glideEnds=Math.abs(last-first)>1?[first,last]:glideEnds;
+  wakeInvitation();
+}
+document.addEventListener("click",event=>{
+  const link=event.target.closest?.('a[href^="#"]');
+  if(!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)return;
+  const index=sections.findIndex(section=>"#"+section.id===link.hash);
+  if(index<0)return;
+  event.preventDefault();
+  glideTo(starts[index]);
+  // An editor preview keeps its draft in the address, so reloading still shows it.
+  if(!location.hash.startsWith("#preview="))try{history.replaceState(null,"",link.hash);}catch{}
+});
+for(const type of ["wheel","touchstart","pointerdown"])addEventListener(type,stopGlide,{passive:true});
+addEventListener("keydown",event=>{
+  if(["ArrowUp","ArrowDown","PageUp","PageDown","Home","End"," "].includes(event.key) && event.target!==unfold)stopGlide();
+});
+// Keyboard focus brings a control into view when its chapter is taller than the screen.
+panels.forEach((panel,i)=>panel.addEventListener("focusin",event=>{
+  const box=event.target.getBoundingClientRect();
+  if(overflow[i] && (box.top<0 || box.bottom>innerHeight))glideTo(starts[i]+((starts[i+1]??end)-starts[i])*.6);
+}));
 document.body.classList.add("cinema");
-addEventListener("scroll",queueSample,{passive:true});addEventListener("resize",measure);
+addEventListener("scroll",wakeInvitation,{passive:true});addEventListener("resize",measure);
 addEventListener("pageshow",measure);
-new ResizeObserver(measure).observe(document.querySelector("main"));
-measure();sample();
+reducedMotion.addEventListener("change",wakeInvitation);
+const sizes=new ResizeObserver(measure);
+for(const node of [document.querySelector("main"),scene,...panels.map(panel=>panel.firstElementChild)])sizes.observe(node);
+measure();

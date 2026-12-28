@@ -1,109 +1,191 @@
-// Only the frame compositor publishes a visible moment. Native scrolling supplies destinations.
+// Shows the scroll film. Sheets are ordinary <img> elements, so the browser decodes them away from
+// the main thread and scrolling never waits for a picture. This also works from a local folder.
+// When a sheet is still travelling, the nearest finished frame stands in, then dissolves.
 (() => {
-  const settings=data.playback, canvas=document.querySelector("canvas");
-  const ctx=data.filmBase && canvas.getContext("2d");
-  if(!ctx) return;
-  const columns=settings.columns, rows=settings.rows, perSheet=columns*rows;
-  const sheetCount=Math.ceil(settings.frameCount/perSheet);
+  const settings=data.playback, stage=document.querySelector(".film");
+  if(!data.filmBase) return;
+  const {columns,rows,frameCount}=settings, perSheet=columns*rows;
+  const sheetCount=Math.ceil(frameCount/perSheet), lastFrame=frameCount-1;
+  const base=data.filmBase.replace(/\/$/,"");
   const portrait=matchMedia("(max-aspect-ratio: 4/5)");
-  const cache=new Map(), pending=new Set(), failedUntil=new Map();
-  let generation=0, layout="", target=readMoment(), shown=target, direction=1;
-  let task=0, previousTime=0, fallbackTimer=0, retryTimer=0, stalledAt=null;
-  let lastFrame=-1, oldW=0, oldH=0, priority=[];
+  // Files are fetched well ahead; only the sheets beside the playhead are decoded and mounted.
+  const AHEAD=navigator.connection?.saveData?8:28, BEHIND=3, DOWNLOADS=6, DISSOLVE_MS=260;
+  const DECODES=(navigator.hardwareConcurrency||4)>=4?3:2;
+  // The slight enlargement keeps the film's dark rounded corners off screen.
+  const OVERSCAN=1.03;
+  const files=new Map(), mounted=new Map(), decoding=new Set(), failedUntil=new Map();
+  let generation=0, layout="", retryTimer=0, near=[];
+  let here=-1, direction=1, speed=0, lead=0, decodeMs=150, position=null, painted=null, dissolveStart=null, stale=true;
+
+  // Even frames sit below, odd frames above, and the old picture fades out on top after a jump.
+  const layers=["even","odd","old"].map(()=>{
+    const node=add(stage,"div","");
+    return {node,image:null,frame:-1,opacity:""};
+  });
+  const [even,odd,old]=layers;
   const sheetOf=frame=>Math.floor(frame/perSheet);
-  const visibleFrame=m=>frameAt(reducedMotion.matches?Math.min(panels.length-1,Math.floor(m+.14)):m);
-  const sheetFor=m=>sheetOf(visibleFrame(m));
-  function wake() {
-    if(!task && !document.hidden) task=requestAnimationFrame(render);
-  }
-  function trimCache(){
-    for(const sheet of cache.keys()) if(!priority.includes(sheet))cache.delete(sheet);
-  }
-  function fetchSheet(index) {
-    const version=generation, image=new Image();
-    pending.add(index);image.decoding="async";
-    image.onload=async()=>{
-      try{await image.decode();}catch{/* The load event already confirmed an image. */}
-      if(version!==generation)return;
-      pending.delete(index);
-      if(priority.includes(index))cache.set(index,image);
-      wake();
-    };
+  const exists=n=>n>=0 && n<sheetCount;
+
+  function download(index) {
+    const image=new Image(), file={image,loaded:false};
+    files.set(index,file);
+    image.decoding="async";image.fetchPriority=index===here?"high":"auto";
+    image.onload=()=>{file.loaded=true;plan();};
     image.onerror=()=>{
-      if(version!==generation)return;
-      pending.delete(index);failedUntil.set(index,performance.now()+4000);
-      clearTimeout(retryTimer);retryTimer=setTimeout(wake,4050);wake();
+      if(files.get(index)!==file)return;
+      if(!stage.classList.contains("ready"))showBackdrop();
+      files.delete(index);failedUntil.set(index,performance.now()+4000);
+      clearTimeout(retryTimer);retryTimer=setTimeout(plan,4050);plan();
     };
-    image.src=data.filmBase.replace(/\/$/,"")+"/"+layout+"/"+String(index).padStart(3,"0")+".webp?v=cors2";
+    image.src=base+"/"+layout+"/"+String(index).padStart(3,"0")+".webp?v=cors2";
   }
-  function prepare(next) {
-    const here=sheetFor(shown), nextSheet=sheetFor(next), goal=sheetFor(target);
-    const wishes=[nextSheet,here,goal,nextSheet+direction,nextSheet-direction,nextSheet+2*direction];
-    priority=[...new Set(wishes)].filter(n=>n>=0 && n<sheetCount);
-    // Keep recent sheets when capacity allows, including both sides of a direction change.
-    for(const n of [...cache.keys()].reverse())if(priority.length<6 && !priority.includes(n))priority.push(n);
-    trimCache();
-    for(const n of priority) {
-      if(pending.size>=3)break;
-      if(!cache.has(n) && !pending.has(n) && !(failedUntil.get(n)>performance.now()))fetchSheet(n);
+  function forget(index) {
+    const {image,loaded}=files.get(index);
+    files.delete(index);
+    if(!loaded){image.onload=image.onerror=null;image.removeAttribute("src");}
+  }
+  async function mount(index) {
+    const version=generation, {image}=files.get(index);
+    decoding.add(index);
+    const started=performance.now();
+    try{await image.decode();}catch{/* The load event already confirmed an image. */}
+    if(version!==generation)return;
+    decoding.delete(index);
+    decodeMs+=(Math.min(600,performance.now()-started)-decodeMs)*.3;
+    // During a fast scroll a sheet can land late and still be the closest picture there is.
+    const closest=Math.min(...[...mounted.keys()].map(n=>Math.abs(n-here)));
+    if(files.has(index) && (near.includes(index) || Math.abs(index-here)<closest)) {
+      const images=layers.map(layer=>{
+        const copy=image.cloneNode();
+        copy.alt="";layer.node.append(copy);
+        return copy;
+      });
+      const sheet={images,ratio:(image.naturalWidth/columns)/(image.naturalHeight/rows)};
+      size(sheet);mounted.set(index,sheet);wakeInvitation();
+    }
+    plan();
+  }
+  function unmount(index) {
+    const {images}=mounted.get(index);
+    layers.forEach((layer,i)=>{
+      if(layer.image===images[i]){layer.image=null;layer.frame=-1;}
+      images[i].remove();
+    });
+    mounted.delete(index);
+  }
+  function size(sheet) {
+    const w=stage.clientWidth, h=stage.clientHeight;
+    sheet.width=Math.max(w,h*sheet.ratio)*OVERSCAN;sheet.height=sheet.width/sheet.ratio;
+    sheet.left=(w-sheet.width)/2;sheet.top=(h-sheet.height)/2;
+    for(const image of sheet.images){image.style.width=sheet.width*columns+"px";image.style.height=sheet.height*rows+"px";}
+  }
+  function plan() {
+    if(here<0)return;
+    const step=direction;
+    // Decoding takes a moment, so at speed it aims for where the playhead will be by then.
+    near=(lead?[lead,lead+1,lead+2,0,1].map(n=>here+n*step):[here,here+step,here-step,here+2*step]).filter(exists);
+    // Whatever is on screen stays mounted until something closer has been decoded.
+    const inUse=new Set(layers.filter(layer=>layer.image && layer.opacity!=="0").map(layer=>sheetOf(layer.frame)));
+    const closest=[...mounted.keys()].sort((a,b)=>Math.abs(a-here)-Math.abs(b-here))[0];
+    for(const n of [...mounted.keys()])if(!near.includes(n) && !inUse.has(n) && n!==closest)unmount(n);
+    for(const n of near) {
+      if(decoding.size>=DECODES)break;
+      if(files.get(n)?.loaded && !mounted.has(n) && !decoding.has(n))mount(n);
+    }
+    // The opening of every chapter gives the chapter links something to land on.
+    const openings=stops.slice(0,-1).map(stop=>sheetOf(Math.round(stop*lastFrame)));
+    const queue=[...near,...openings];
+    // Every fourth sheet first: on a slow connection the film gets coarser, never stuck.
+    for(let i=1;i<=AHEAD;i++)if((here+i*step)%4===0)queue.push(here+i*step);
+    for(let i=1;i<=AHEAD;i++)queue.push(here+i*step);
+    for(let i=1;i<=BEHIND;i++)queue.push(here-i*step);
+    // Distant files are let go; the browser's own cache still has the finished ones.
+    for(const n of [...files.keys()])if(Math.abs(n-here)>AHEAD+4 && !openings.includes(n) && !decoding.has(n))forget(n);
+    let active=0;
+    for(const file of files.values())if(!file.loaded)active++;
+    // The sheet on screen should not have to share the connection with many others.
+    const limit=files.get(here)?.loaded?DOWNLOADS:3, now=performance.now();
+    for(const n of new Set(queue)) {
+      if(active>=limit && !(n===here && active<=DOWNLOADS))break;
+      if(exists(n) && !files.has(n) && !(failedUntil.get(n)>now)){download(n);active++;}
     }
   }
-  function paint(frame) {
-    const img=cache.get(sheetOf(frame));
-    if(!img)return false;
-    const w=innerWidth,h=innerHeight;
-    if(frame!==lastFrame || w!==oldW || h!==oldH) {
-      const dpr=Math.min(devicePixelRatio||1,2);
-      const cw=Math.round(w*dpr),ch=Math.round(h*dpr);
-      if(canvas.width!==cw || canvas.height!==ch){canvas.width=cw;canvas.height=ch;}
-      const sw=img.naturalWidth/columns,sh=img.naturalHeight/rows,slot=frame%perSheet;
-      const scale=Math.max(cw/sw,ch/sh),dw=sw*scale,dh=sh*scale;
-      ctx.drawImage(img,(slot%columns)*sw,Math.floor(slot/columns)*sh,sw,sh,(cw-dw)/2,(ch-dh)/2,dw,dh);
-      lastFrame=frame;oldW=w;oldH=h;
+  function nearestFrame(frame) {
+    let best=null;
+    for(const n of mounted.keys()) {
+      const first=n*perSheet, candidate=Math.min(first+perSheet-1,lastFrame,Math.max(first,frame));
+      if(best===null || Math.abs(candidate-frame)<Math.abs(best-frame))best=candidate;
     }
-    canvas.style.visibility="visible";
-    return true;
+    return best;
   }
-  function render(time) {
-    task=0;
-    const dt=previousTime?Math.max(1,Math.min(40,time-previousTime)):16;
-    previousTime=time;
-    const distance=target-shown;
-    const settled=Math.abs(distance)<.0002;
-    let next=reducedMotion.matches || settled ? target : shown+distance*(-Math.expm1(-dt/settings.smoothingMs));
-    prepare(next);
-    let ready=paint(visibleFrame(next));
-    // Advance to the edge of the decoded range when the following sheet is still travelling.
-    if(!ready && cache.has(sheetFor(shown)) && sheetFor(next)!==sheetFor(shown)) {
-      let lo=shown,hi=next;
-      for(let i=0;i<12;i++){
-        const mid=(lo+hi)/2;
-        if(sheetFor(mid)===sheetFor(shown))lo=mid;else hi=mid;
-      }
-      if(Math.abs(lo-shown)>.0001 && !reducedMotion.matches){next=lo;ready=paint(visibleFrame(next));}
+  function show(layer,frame) {
+    if(layer.frame===frame)return;
+    const sheet=mounted.get(sheetOf(frame)), image=sheet.images[layers.indexOf(layer)], slot=frame%perSheet;
+    image.style.transform="translate("+(sheet.left-(slot%columns)*sheet.width)+"px,"+(sheet.top-Math.floor(slot/columns)*sheet.height)+"px)";
+    if(layer.image!==image) {
+      image.style.visibility="visible";
+      if(layer.image)layer.image.style.visibility="hidden";
+      layer.image=image;
     }
-    if(ready){
-      stalledAt=null;clearTimeout(fallbackTimer);
-    }else{
-      if(stalledAt===null){stalledAt=time;clearTimeout(fallbackTimer);fallbackTimer=setTimeout(wake,950);}
-      if(time-stalledAt<900)return;
-      // A network outage leaves the invitation usable over its bundled poster.
-      canvas.style.visibility="hidden";
-    }
-    shown=next;showMoment(shown);
-    if(shown!==target)wake();
+    layer.frame=frame;
   }
-  window.updateWeddingFilm=moment=>{
+  function fade(layer,opacity) {
+    const value=String(opacity);
+    if(layer.opacity!==value){layer.opacity=value;layer.node.style.opacity=value;}
+  }
+  function setLayout() {
     const variant=portrait.matches?"mobile":"desktop";
-    if(layout!==variant){
-      layout=variant;generation++;pending.clear();cache.clear();failedUntil.clear();
-      lastFrame=-1;canvas.style.visibility="hidden";stalledAt=null;
+    if(variant===layout)return;
+    layout=variant;generation++;
+    for(const n of [...mounted.keys()])unmount(n);
+    for(const n of [...files.keys()])forget(n);
+    decoding.clear();failedUntil.clear();
+    here=-1;painted=null;dissolveStart=null;fade(old,0);stage.classList.remove("ready");
+  }
+  window.weddingFilm={
+    resize(){setLayout();stale=true;},
+    // Returns true while the picture still has somewhere to go.
+    draw(goal,time,dt,snap) {
+      // Rests on a whole frame and glides between frames while moving.
+      const rest=Math.round(goal);
+      if(position===null || snap)position=rest;
+      const before=position;
+      position+=(rest-position)*-Math.expm1(-dt/55);
+      if(Math.abs(rest-position)<.02)position=rest;
+      if(position!==before)direction=position>before?1:-1;
+      const low=Math.floor(position), mix=position-low;
+      speed+=(Math.abs(position-before)/dt-speed)*-Math.expm1(-dt/80);
+      const ahead=position===rest?0:Math.min(6,Math.floor(speed*decodeMs/perSheet));
+      if(sheetOf(low)!==here || ahead!==lead){here=sheetOf(low);lead=ahead;plan();}
+      if(stale) {
+        for(const sheet of mounted.values())size(sheet);
+        for(const layer of layers)layer.frame=-1;
+        painted=null;stale=false;
+      }
+      const exact=mounted.has(sheetOf(low)) && (mix===0 || mounted.has(sheetOf(low+1)));
+      const shown=exact?position:nearestFrame(Math.round(position));
+      if(shown===null)return position!==rest;
+      if(shown!==painted) {
+        if(painted!==null && !snap && dissolveStart===null && Math.abs(shown-painted)>perSheet) {
+          const last=nearestFrame(Math.round(painted));
+          if(Math.abs(last-painted)<1){show(old,last);fade(old,1);dissolveStart=time;}
+        }
+        const first=Math.floor(shown), part=shown-first, isOdd=first%2===1;
+        show(isOdd?odd:even,first);
+        if(part)show(isOdd?even:odd,first+1);
+        fade(odd,isOdd?1-part:part);
+        painted=shown;
+        stage.classList.add("ready");
+      }
+      if(dissolveStart!==null) {
+        const t=clamp((time-dissolveStart)/DISSOLVE_MS);
+        fade(old,1-ease(t));
+        if(t===1){dissolveStart=null;plan();}
+      }
+      return position!==rest || dissolveStart!==null;
     }
-    if(moment!==target)direction=moment>target?1:-1;
-    target=moment;wake();
   };
-  reducedMotion.addEventListener("change",wake);
-  portrait.addEventListener("change",()=>window.updateWeddingFilm(readMoment()));
-  document.addEventListener("visibilitychange",wake);
-  window.updateWeddingFilm(target);
+  setLayout();
+  wakeInvitation();
+  setTimeout(()=>{if(!stage.classList.contains("ready"))showBackdrop();},5000);
 })();
