@@ -9,12 +9,13 @@
   const base=data.filmBase.replace(/\/$/,"");
   const portrait=matchMedia("(max-aspect-ratio: 4/5)");
   // Files are fetched well ahead; only the sheets beside the playhead are decoded and mounted.
-  const AHEAD=navigator.connection?.saveData?8:28, BEHIND=3, DOWNLOADS=6, DECODES=2, DISSOLVE_MS=260;
+  const AHEAD=navigator.connection?.saveData?8:28, BEHIND=3, DOWNLOADS=6, DISSOLVE_MS=260;
+  const DECODES=(navigator.hardwareConcurrency||4)>=4?3:2;
   // The slight enlargement keeps the film's dark rounded corners off screen.
   const OVERSCAN=1.03;
   const files=new Map(), mounted=new Map(), decoding=new Set(), failedUntil=new Map();
   let generation=0, layout="", retryTimer=0, near=[];
-  let here=-1, direction=1, position=null, painted=null, dissolveStart=null, stale=true;
+  let here=-1, direction=1, speed=0, lead=0, decodeMs=150, position=null, painted=null, dissolveStart=null, stale=true;
 
   // Even frames sit below, odd frames above, and the old picture fades out on top after a jump.
   const layers=["even","odd","old"].map(()=>{
@@ -46,10 +47,14 @@
   async function mount(index) {
     const version=generation, {image}=files.get(index);
     decoding.add(index);
+    const started=performance.now();
     try{await image.decode();}catch{/* The load event already confirmed an image. */}
     if(version!==generation)return;
     decoding.delete(index);
-    if(near.includes(index)) {
+    decodeMs+=(Math.min(600,performance.now()-started)-decodeMs)*.3;
+    // During a fast scroll a sheet can land late and still be the closest picture there is.
+    const closest=Math.min(...[...mounted.keys()].map(n=>Math.abs(n-here)));
+    if(files.has(index) && (near.includes(index) || Math.abs(index-here)<closest)) {
       const images=layers.map(layer=>{
         const copy=image.cloneNode();
         copy.alt="";layer.node.append(copy);
@@ -77,10 +82,12 @@
   function plan() {
     if(here<0)return;
     const step=direction;
-    near=[here,here+step,here-step,here+2*step].filter(exists);
+    // Decoding takes a moment, so at speed it aims for where the playhead will be by then.
+    near=(lead?[lead,lead+1,lead+2,0,1].map(n=>here+n*step):[here,here+step,here-step,here+2*step]).filter(exists);
     // Whatever is on screen stays mounted until something closer has been decoded.
     const inUse=new Set(layers.filter(layer=>layer.image && layer.opacity!=="0").map(layer=>sheetOf(layer.frame)));
-    for(const n of [...mounted.keys()])if(!near.includes(n) && !inUse.has(n))unmount(n);
+    const closest=[...mounted.keys()].sort((a,b)=>Math.abs(a-here)-Math.abs(b-here))[0];
+    for(const n of [...mounted.keys()])if(!near.includes(n) && !inUse.has(n) && n!==closest)unmount(n);
     for(const n of near) {
       if(decoding.size>=DECODES)break;
       if(files.get(n)?.loaded && !mounted.has(n) && !decoding.has(n))mount(n);
@@ -147,7 +154,9 @@
       if(Math.abs(rest-position)<.02)position=rest;
       if(position!==before)direction=position>before?1:-1;
       const low=Math.floor(position), mix=position-low;
-      if(sheetOf(low)!==here){here=sheetOf(low);plan();}
+      speed+=(Math.abs(position-before)/dt-speed)*-Math.expm1(-dt/80);
+      const ahead=position===rest?0:Math.min(6,Math.floor(speed*decodeMs/perSheet));
+      if(sheetOf(low)!==here || ahead!==lead){here=sheetOf(low);lead=ahead;plan();}
       if(stale) {
         for(const sheet of mounted.values())size(sheet);
         for(const layer of layers)layer.frame=-1;
