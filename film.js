@@ -13,6 +13,15 @@
   const DECODES=(navigator.hardwareConcurrency||4)>=4?3:2;
   // The slight enlargement keeps the film's dark rounded corners off screen.
   const OVERSCAN=1.03;
+  // A portrait tablet is much wider than the tall film. Covering it would blow each picture up about
+  // three times and cut off a quarter of its height, so the picture fills nine tenths of the width,
+  // keeping nearly all of its height, and its sides fade softly into the night-blue page. Phones stay edge to edge. (Painting a blurred copy
+  // into the sides was tried: reading every new sheet's pixels cost frames, so the sides stay plain.)
+  const FIT_FROM=1.12, FILL_WIDTH=.9;
+  // Phones and tablets keep fewer finished sheets, so a long visit never runs them out of memory.
+  // The files stay in the browser's cache, so a dropped sheet comes back quickly.
+  const lowMemory=(navigator.deviceMemory||8)<=4 || matchMedia("(pointer: coarse)").matches;
+  const KEEP=lowMemory?40:Infinity;
   const files=new Map(), mounted=new Map(), decoding=new Set(), failedUntil=new Map();
   let generation=0, layout="", retryTimer=0, near=[];
   let here=-1, direction=1, speed=0, lead=0, decodeMs=150, position=null, painted=null, dissolveStart=null, stale=true;
@@ -23,6 +32,7 @@
     return {node,image:null,frame:-1,opacity:""};
   });
   const [even,odd,old]=layers;
+  let fitted=false;
   // Where the film itself jumps to another shot: the last frame before the jump, how many frames
   // on each side dissolve into one another, and optionally how much more scroll distance to give it.
   const cuts=Array.isArray(data.filmCuts)?data.filmCuts:[];
@@ -79,7 +89,11 @@
   }
   function size(sheet) {
     const w=stage.clientWidth, h=stage.clientHeight;
-    sheet.width=Math.max(w,h*sheet.ratio)*OVERSCAN;sheet.height=sheet.width/sheet.ratio;
+    fitted=w/h>sheet.ratio*FIT_FROM && sheet.ratio<1;
+    if(fitted){sheet.width=Math.max(h*OVERSCAN*sheet.ratio,w*FILL_WIDTH);sheet.height=sheet.width/sheet.ratio;}
+    else{sheet.width=Math.max(w,h*sheet.ratio)*OVERSCAN;sheet.height=sheet.width/sheet.ratio;}
+    stage.classList.toggle("fitted",fitted);
+    stage.style.setProperty("--band",Math.max(0,Math.round((w-sheet.width)/2))+"px");
     sheet.left=(w-sheet.width)/2;sheet.top=(h-sheet.height)/2;
     for(const image of sheet.images){image.style.width=sheet.width*columns+"px";image.style.height=sheet.height*rows+"px";}
   }
@@ -106,6 +120,12 @@
     // Finished files are kept: they are small, scrolling back is instant, and throwing many away
     // makes the browser stop for a long clean-up mid-scroll. Unfinished distant ones are dropped.
     for(const [n,file] of [...files])if(!file.loaded && Math.abs(n-here)>AHEAD+4 && !openings.includes(n))forget(n);
+    // On phones and tablets, one far-away finished sheet at a time is let go, never a big batch.
+    if(files.size>KEEP) {
+      let far=-1;
+      for(const n of files.keys())if(!mounted.has(n) && !decoding.has(n) && !near.includes(n) && !openings.includes(n) && (far<0 || Math.abs(n-here)>Math.abs(far-here)))far=n;
+      if(far>=0 && Math.abs(far-here)>AHEAD)forget(far);
+    }
     let active=0;
     for(const file of files.values())if(!file.loaded)active++;
     // The sheet on screen should not have to share the connection with many others.
